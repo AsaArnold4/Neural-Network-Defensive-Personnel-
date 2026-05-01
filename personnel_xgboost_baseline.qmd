@@ -1,0 +1,386 @@
+---
+title: "NFL Defensive Personnel Recommender — XGBoost Baseline"
+author: "Asa Arnold"
+format: html
+---
+
+---
+
+## 1. Load Libraries
+
+```{python}
+from sklearn.metrics import mean_squared_error, roc_auc_score
+import pandas as pd
+import numpy as np
+import nflreadpy
+from xgboost import XGBRegressor
+from sklearn.preprocessing import LabelEncoder
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.rcParams['figure.dpi'] = 150
+import warnings
+warnings.filterwarnings("ignore")
+```
+
+---
+
+## 2. Load Data (2020–2025 via Participation)
+
+We use `load_participation` with `include_pbp=True` to merge personnel strings directly onto play-by-play data. This mirrors the approach used in the R exploratory analysis. Seasons 2020–2024 form the training set; 2025 is held out as the test set.
+
+
+```{python}
+seasons = list(range(2020, 2026))
+
+pbp_dfs = []
+part_dfs = []
+
+for season in seasons:
+    print(f"Loading {season}...")
+    
+    pbp = nflreadpy.load_pbp(seasons=[season]).to_pandas()
+    pbp["season"] = season
+    pbp_dfs.append(pbp)
+    
+    part = nflreadpy.load_participation(seasons=[season]).to_pandas()
+    part["season"] = season
+    part_dfs.append(part)
+
+pbp_raw  = pd.concat(pbp_dfs,  ignore_index=True)
+part_raw = pd.concat(part_dfs, ignore_index=True)
+
+print(f"PBP rows:           {len(pbp_raw):,}")
+print(f"Participation rows: {len(part_raw):,}")
+print(f"Participation cols: {list(part_raw.columns)}")
+```
+
+---
+
+```{python}
+raw = pbp_raw.merge(
+    part_raw[[
+        "nflverse_game_id", "play_id",
+        "offense_personnel", "defense_personnel"
+    ]],
+    left_on=["game_id", "play_id"],
+    right_on=["nflverse_game_id", "play_id"],
+    how="inner"
+)
+
+print(f"Merged rows: {len(raw):,}")
+print(f"Sample offense_personnel: {raw['offense_personnel'].dropna().iloc[0]}")
+print(f"Sample defense_personnel: {raw['defense_personnel'].dropna().iloc[0]}")
+```
+
+## 3. Derive Personnel Groupings
+
+```{python}
+import re
+
+def extract_offense_personnel(s):
+    if not isinstance(s, str):
+        return None
+    rb = re.search(r'(\d+)\s*RB', s)
+    te = re.search(r'(\d+)\s*TE', s)
+    if rb and te:
+        return str(int(rb.group(1))) + str(int(te.group(1)))
+    return None
+
+def extract_defense_personnel(s):
+    if not isinstance(s, str):
+        return None
+    cb = re.search(r'(\d+)\s*CB', s)
+    fs = re.search(r'(\d+)\s*FS', s)
+    ss = re.search(r'(\d+)\s*SS', s)
+    db_count = (
+        int(cb.group(1)) if cb else 0
+    ) + (
+        int(fs.group(1)) if fs else 0
+    ) + (
+        int(ss.group(1)) if ss else 0
+    )
+    if db_count == 4:
+        return "Base"
+    elif db_count == 5:
+        return "Nickel"
+    elif db_count == 6:
+        return "Dime"
+    return None
+
+raw["offense_personnel_group"] = raw["offense_personnel"].apply(extract_offense_personnel)
+raw["defense_personnel_group"] = raw["defense_personnel"].apply(extract_defense_personnel)
+```
+
+---
+
+## 4. Filter and Clean to runs and passes
+
+```{python}
+features = [
+    "season", "down", "ydstogo", "yardline_100",
+    "score_differential", "quarter_seconds_remaining",
+    "half_seconds_remaining", "game_seconds_remaining",
+    "posteam", "defteam",
+    "offense_personnel_group", "defense_personnel_group",
+    "play_type", "epa", "week"
+]
+
+df = raw[raw["play_type"].isin(["run", "pass"])].copy()
+df = df[features].dropna()
+df = df[df["offense_personnel_group"].notna()]
+df = df[df["defense_personnel_group"].notna()]
+
+print(f"Clean dataset: {len(df):,} plays")
+print(f"Seasons: {sorted(df['season'].unique())}")
+```
+
+---
+
+## 5. Seasonal Weighting (more recent is more important)
+
+```{python}
+season_weights = {
+    2020: 0.1,
+    2021: 0.2,
+    2022: 0.4,
+    2023: 0.6,
+    2024: 0.8,
+    2025: 1.0
+}
+
+df["sample_weight"] = df["season"].map(season_weights)
+print("Sample weight distribution:")
+print(df.groupby("season")["sample_weight"].first())
+```
+
+---
+
+## 6. Encode Categorical Variables
+
+Teams and personnel groupings are label encoded for XGBoost compatibility.
+
+```{python}
+le_team = LabelEncoder()
+le_off = LabelEncoder()
+le_def = LabelEncoder()
+le_play = LabelEncoder()
+
+df["posteam_enc"]   = le_team.fit_transform(df["posteam"])
+df["defteam_enc"]   = le_team.transform(df["defteam"].where(
+    df["defteam"].isin(le_team.classes_), df["posteam"]
+))
+df["off_pers_enc"]  = le_off.fit_transform(df["offense_personnel_group"])
+df["def_pers_enc"]  = le_def.fit_transform(df["defense_personnel_group"])
+df["play_type_enc"] = le_play.fit_transform(df["play_type"])
+```
+
+---
+
+## 7. Separate Run EPA, Pass EPA, and Play Type Probability
+
+`E[EPA] = P(pass) * E[EPA | pass] + (1 - P(pass)) * E[EPA | run]`
+
+```{python}
+FEATURE_COLS = [
+    "down", "ydstogo", "yardline_100",
+    "score_differential", "quarter_seconds_remaining",
+    "half_seconds_remaining", "game_seconds_remaining",
+    "posteam_enc", "defteam_enc",
+    "off_pers_enc", "def_pers_enc"
+]
+
+train = df[
+    (df["season"].between(2020, 2024)) |
+    ((df["season"] == 2025) & (df["week"].between(1, 9)))
+].copy()
+
+test = df[
+    (df["season"] == 2025) & (df["week"].between(10, 18))
+].copy()
+
+X_train = train[FEATURE_COLS]
+X_test  = test[FEATURE_COLS]
+w_train = train["sample_weight"]
+
+# --- Run EPA ---
+run_train = train[train["play_type"] == "run"]
+run_test  = test[test["play_type"] == "run"]
+
+model_run = XGBRegressor(n_estimators=300, learning_rate=0.05,
+                          max_depth=5, subsample=0.8,
+                          colsample_bytree=0.8, random_state=42)
+model_run.fit(
+    run_train[FEATURE_COLS], run_train["epa"],
+    sample_weight=run_train["sample_weight"]
+)
+
+# --- Pass EPA ---
+pass_train = train[train["play_type"] == "pass"]
+pass_test  = test[test["play_type"] == "pass"]
+
+model_pass = XGBRegressor(n_estimators=300, learning_rate=0.05,
+                           max_depth=5, subsample=0.8,
+                           colsample_bytree=0.8, random_state=42)
+model_pass.fit(
+    pass_train[FEATURE_COLS], pass_train["epa"],
+    sample_weight=pass_train["sample_weight"]
+)
+
+from xgboost import XGBClassifier
+
+model_platype = XGBClassifier(n_estimators=300, learning_rate=0.05,
+                               max_depth=5, subsample=0.8,
+                               colsample_bytree=0.8,
+                               use_label_encoder=False,
+                               eval_metric="logloss", random_state=42)
+model_platype.fit(
+    X_train, (train["play_type"] == "pass").astype(int),
+    sample_weight=w_train
+)
+```
+
+```{python}
+train.to_csv('train.csv')
+test.to_csv('test.csv')
+```
+
+---
+
+## 8. Evaluate Baseline Performance
+
+```{python}
+# Run EPA RMSE
+run_preds = model_run.predict(run_test[FEATURE_COLS])
+run_rmse  = np.sqrt(mean_squared_error(run_test["epa"], run_preds))
+
+# Pass EPA RMSE
+pass_preds = model_pass.predict(pass_test[FEATURE_COLS])
+pass_rmse  = np.sqrt(mean_squared_error(pass_test["epa"], pass_preds))
+
+# Play type accuracy and ROC-AUC
+y_test_play = (test["play_type"] == "pass").astype(int)
+
+play_preds = model_platype.predict(X_test)
+play_probs = model_platype.predict_proba(X_test)[:, 1]
+
+play_acc = (play_preds == y_test_play).mean()
+play_auc = roc_auc_score(y_test_play, play_probs)
+
+print("Test set: 2025 Weeks 10-18")
+print(f"Run EPA  RMSE      : {run_rmse:.4f}")
+print(f"Pass EPA RMSE      : {pass_rmse:.4f}")
+print(f"Play Type Accuracy : {play_acc:.4f}")
+print(f"Play Type ROC-AUC  : {play_auc:.4f}")
+```
+
+---
+
+## 9. Counterfactual Recommendation Function
+
+```{python}
+def recommend_defense(
+    down, ydstogo, yardline_100,
+    score_differential, quarter_seconds_remaining,
+    half_seconds_remaining, game_seconds_remaining,
+    posteam, defteam, off_personnel
+):
+    packages = ["Base", "Nickel", "Dime"]
+    results = {}
+
+    for pkg in packages:
+        try:
+            posteam_enc = le_team.transform([posteam])[0]
+            defteam_enc = le_team.transform([defteam])[0]
+        except ValueError:
+            print("Unknown team — check team abbreviation.")
+            return
+
+        off_enc = le_off.transform([off_personnel])[0] \
+            if off_personnel in le_off.classes_ else -1
+        def_enc = le_def.transform([pkg])[0]
+
+        row = pd.DataFrame([{
+            "down": down,
+            "ydstogo": ydstogo,
+            "yardline_100": yardline_100,
+            "score_differential": score_differential,
+            "quarter_seconds_remaining": quarter_seconds_remaining,
+            "half_seconds_remaining": half_seconds_remaining,
+            "game_seconds_remaining": game_seconds_remaining,
+            "posteam_enc": posteam_enc,
+            "defteam_enc": defteam_enc,
+            "off_pers_enc": off_enc,
+            "def_pers_enc": def_enc
+        }])
+
+        p_pass    = model_platype.predict_proba(row)[0][1]
+        epa_run   = model_run.predict(row)[0]
+        epa_pass  = model_pass.predict(row)[0]
+        epa_exp   = p_pass * epa_pass + (1 - p_pass) * epa_run
+
+        results[pkg] = {
+            "Expected EPA": round(epa_exp, 4),
+            "Run EPA":       round(epa_run, 4),
+            "Pass EPA":      round(epa_pass, 4),
+            "P(Pass)":       round(p_pass, 4)
+        }
+
+    results_df = pd.DataFrame(results).T.sort_values("Expected EPA")
+    best = results_df.index[0]
+    second = results_df.index[1]
+    margin = results_df.loc[second, "Expected EPA"] - results_df.loc[best, "Expected EPA"]
+
+    print(f"\n{'='*50}")
+    print(f"  RECOMMENDATION: {best}")
+    print(f"  Margin over next best ({second}): {margin:.4f} EPA")
+    print(f"{'='*50}\n")
+    print(results_df.to_string())
+    return results_df
+
+
+
+example = recommend_defense(
+    down=2, ydstogo=1, yardline_100=30,
+    score_differential=0,
+    quarter_seconds_remaining=120,
+    half_seconds_remaining=120,
+    game_seconds_remaining=1920,
+    posteam="LA", defteam="MIN",
+    off_personnel="13"
+)
+```
+
+---
+
+## 10. Feature Importance
+
+```{python}
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+for ax, model, title in zip(
+    axes,
+    [model_run, model_pass],
+    ["Run EPA Feature Importance", "Pass EPA Feature Importance"]
+):
+    importance = pd.Series(model.feature_importances_, index=FEATURE_COLS)
+    importance.sort_values().plot(kind="barh", ax=ax)
+    ax.set_title(title)
+    ax.set_xlabel("Importance Score")
+
+plt.tight_layout()
+plt.show()
+```
+
+---
+
+## 11. Summary
+
+Key metrics to beat with the neural network:
+
+| Metric | XGBoost Baseline |
+|---|---|
+| Run EPA RMSE | *(see output above)* |
+| Pass EPA RMSE | *(see output above)* |
+| Play Type Accuracy | *(see output above)* |
+
+The next step is to replace the XGBoost models with a feedforward MLP using embedding layers for categorical variables, which should better capture nonlinear interactions between team identity, personnel groupings, and situational features.
